@@ -1,0 +1,5 @@
+PySide6>=6.6.0
+mysql-connector-python>=8.3.0
+psycopg2-binary>=2.9.9
+rapidfuzz>=3.6.1
+SQLAlchemy>=2.0.0

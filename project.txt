@@ -1,0 +1,279 @@
+You are a senior Python engineer, database architect, and data migration specialist.
+
+Your task is to build a production-grade desktop application in Python that performs a structured, dependency-aware migration from a MySQL database to a PostgreSQL database.
+
+This is NOT a simple script. It must be a well-architected internal engineering tool.
+
+----------------------------------------
+PROJECT GOAL
+----------------------------------------
+
+Build a Python desktop application that:
+
+1. Connects to:
+   - Source: MySQL database
+   - Target: PostgreSQL database
+
+2. Automatically:
+   - Detects all tables in both databases
+   - Identifies tables that contain data in MySQL
+   - Inspects schema (columns, types, constraints)
+   - Detects foreign key relationships
+
+3. Provides a GUI that allows:
+   - Viewing tables with record counts
+   - Showing ONLY tables with data by default
+   - Selecting/deselecting tables for migration
+   - Running "Auto Match Tables"
+   - Viewing dependency layers (based on FK graph)
+   - Manually overriding table mappings and order
+   - Starting migration ("Pump Data")
+
+----------------------------------------
+CRITICAL REQUIREMENT: DEPENDENCY-AWARE MIGRATION
+----------------------------------------
+
+You MUST implement a dependency-aware migration engine.
+
+The system must:
+
+1. Build a dependency graph:
+   - Nodes = tables
+   - Edges = foreign key relationships
+   - Source: information_schema (MySQL and/or PostgreSQL)
+
+2. Perform topological sorting:
+   - Use Kahn’s Algorithm (or equivalent)
+   - Ensure parent tables are migrated before dependent tables
+
+3. Group tables into execution layers:
+   Example:
+       Layer 1 → No dependencies (lookup tables)
+       Layer 2 → Core entities
+       Layer 3 → First-level dependents
+       ...
+       Final Layer → Logs / temp tables
+
+4. Detect circular dependencies:
+   - If cycles exist:
+       a. Log them clearly
+       b. Provide fallback strategy:
+           - Temporarily disable FK constraints during insert
+           - OR perform partial inserts and deferred updates
+
+5. Expose dependency layers in UI:
+   - Display tables grouped by layer
+   - Allow user to override execution order if needed
+
+----------------------------------------
+DATA MIGRATION ENGINE
+----------------------------------------
+
+The migration process must:
+
+1. Execute layer-by-layer (NOT random table order)
+
+2. For each table:
+   - Option to:
+       * truncate target table
+       * append data
+   - Perform batch inserts (chunking required)
+   - Use transactions per batch or per table
+
+3. Handle foreign key constraints safely:
+   - Provide option to disable constraints during migration:
+       PostgreSQL:
+           SET session_replication_role = 'replica';
+       Restore after:
+           SET session_replication_role = 'origin';
+
+4. Reset sequences after inserts:
+   - Automatically run:
+     SELECT setval(pg_get_serial_sequence('table_name','id'), MAX(id))
+   - Do this for all SERIAL/BIGSERIAL columns
+
+5. Continue on failure:
+   - Log failed rows
+   - Skip problematic records
+   - Do NOT crash entire migration
+
+----------------------------------------
+TABLE MATCHING ENGINE
+----------------------------------------
+
+1. Auto-match tables using:
+   - Exact name match
+   - Fuzzy matching (Levenshtein or similar)
+
+2. Show match confidence score
+
+3. Allow manual override in UI
+
+----------------------------------------
+COLUMN MAPPING ENGINE
+----------------------------------------
+
+1. Auto-map columns by:
+   - Exact name
+   - Similar name (snake_case vs camelCase)
+
+2. Handle mismatches:
+   - Missing columns → ignore or default
+   - Extra columns → ignore
+
+3. Apply type conversions where needed
+
+----------------------------------------
+DATA TYPE HANDLING (CRITICAL)
+----------------------------------------
+
+Handle MySQL → PostgreSQL differences:
+
+- AUTO_INCREMENT → SERIAL / BIGSERIAL
+- TINYINT(1) → BOOLEAN (handle non-0/1 values safely)
+- DATETIME → TIMESTAMP
+- JSON → JSONB
+- ENUM → TEXT (default) OR mapped values
+- DECIMAL → NUMERIC
+- TEXT/VARCHAR differences handled safely
+
+Validate data before insert where necessary.
+
+----------------------------------------
+ERROR HANDLING
+----------------------------------------
+
+- Use proper try/catch blocks
+- Log:
+   - failed rows
+   - failed tables
+   - constraint violations
+- Continue execution even on partial failures
+
+----------------------------------------
+LOGGING SYSTEM
+----------------------------------------
+
+- File-based logs
+- UI log panel
+- Migration summary report:
+   - total tables processed
+   - success/failure count
+   - row counts
+
+----------------------------------------
+UI REQUIREMENTS
+----------------------------------------
+
+Use PySide6 (preferred).
+
+UI must include:
+
+1. Database Connection Panel
+2. Table List:
+   - checkbox per table
+   - row count
+   - match status
+   - dependency layer
+
+3. Buttons:
+   - Connect Databases
+   - Auto Match Tables
+   - Analyze Dependencies
+   - Start Migration
+
+4. Progress Tracking:
+   - per-table progress bar
+   - overall progress
+
+5. Logs panel
+
+----------------------------------------
+ARCHITECTURE REQUIREMENTS
+----------------------------------------
+
+Follow clean architecture principles:
+
+/app
+  /ui
+  /services
+  /database
+  /models
+  /utils
+  main.py
+
+Separation of concerns:
+
+- database → connection + queries
+- services → migration logic
+- ui → interface
+- utils → helpers
+
+Use:
+- OOP design
+- Type hints
+- Clear abstractions
+
+DO NOT:
+- Put everything in one file
+- Write procedural spaghetti code
+
+----------------------------------------
+TECH STACK
+----------------------------------------
+
+- Python 3.11+
+- PySide6 for GUI
+- SQLAlchemy (preferred) OR:
+   - mysql-connector-python
+   - psycopg2
+
+----------------------------------------
+ADVANCED FEATURES (INCLUDE IF POSSIBLE)
+----------------------------------------
+
+- Save/load migration configurations
+- Dry-run mode (no writes)
+- Parallel processing (safe layers only)
+- CLI fallback mode
+
+----------------------------------------
+INPUT CONTEXT
+----------------------------------------
+
+I will provide:
+- MySQL DDL
+- PostgreSQL DDL
+
+Assume:
+- schemas are mostly similar
+- minor differences exist
+- foreign key relationships are significant
+
+----------------------------------------
+OUTPUT REQUIREMENTS
+----------------------------------------
+
+You must provide:
+
+1. Full project structure
+2. All source files
+3. requirements.txt
+4. README with setup instructions
+
+Code must:
+- be clean
+- be modular
+- include comments where necessary
+- follow best practices
+
+----------------------------------------
+
+Do NOT simplify this problem.
+Do NOT generate a single-file script.
+Treat this like building an internal engineering tool used in production.
+
+Focus heavily on:
+- dependency-aware execution
+- robustness
+- maintainability
