@@ -457,3 +457,318 @@ class SingleConnectionDialog(QDialog):
             database=db,
             schema=schema,
         )
+
+
+# ===========================================================================
+# ConnectionDialog — unified add / edit dialog for a named Connection
+# ===========================================================================
+
+class ConnectionDialog(QDialog):
+    """
+    Modal dialog for adding or editing a named :class:`Connection`.
+
+    If *connection* is supplied the dialog opens in edit mode with all
+    fields pre-filled.  On accept() the connection is saved via *registry*.
+
+    Parameters
+    ----------
+    registry   : ConnectionRegistry
+    connection : Connection | None  — None = new connection
+    parent     : QWidget | None
+    """
+
+    def __init__(
+        self,
+        registry,
+        connection=None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        from app.models.connection import Connection
+        from app.utils.connection_registry import ConnectionRegistry
+
+        self._registry: ConnectionRegistry = registry
+        self._edit_conn: Connection | None = connection
+
+        self.setWindowTitle("Edit Connection" if connection else "Add Connection")
+        self.setMinimumWidth(520)
+        self.setStyleSheet(_DARK)
+        self.setWindowFlags(self.windowFlags() & ~Qt.WindowType.WindowContextHelpButtonHint)
+
+        self._build_ui()
+        if connection:
+            self._populate(connection)
+
+    # ------------------------------------------------------------------
+    # UI construction
+    # ------------------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setSpacing(10)
+        root.setContentsMargins(16, 16, 16, 16)
+
+        # ── Name & Type ───────────────────────────────────────────────
+        gen_box = QGroupBox("Connection")
+        gf = QFormLayout(gen_box)
+        gf.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        gf.setSpacing(8)
+
+        self._name_edit = QLineEdit()
+        self._name_edit.setPlaceholderText("e.g. Production MySQL")
+        self._type_combo = QComboBox()
+        self._type_combo.addItems(["MySQL", "PostgreSQL"])
+        self._type_combo.currentIndexChanged.connect(self._on_type_changed)
+
+        gf.addRow("Name:", self._name_edit)
+        gf.addRow("Type:", self._type_combo)
+        root.addWidget(gen_box)
+
+        # ── Connection details ────────────────────────────────────────
+        conn_box = QGroupBox("Database Details")
+        cf = QFormLayout(conn_box)
+        cf.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        cf.setSpacing(8)
+
+        self._host_edit = QLineEdit("localhost")
+        self._port_spin = QSpinBox()
+        self._port_spin.setRange(1, 65535)
+        self._port_spin.setValue(3306)
+        self._user_edit = QLineEdit()
+        self._pw_edit = QLineEdit()
+        self._pw_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._pw_edit.setPlaceholderText("(leave blank to keep existing)")
+        self._db_edit = QLineEdit()
+        self._db_edit.setPlaceholderText("database name")
+        self._schema_row_label = QLabel("Schema:")
+        self._schema_edit = QLineEdit("public")
+        self._schema_edit.setVisible(False)
+        self._schema_row_label.setVisible(False)
+
+        cf.addRow("Host:", self._host_edit)
+        cf.addRow("Port:", self._port_spin)
+        cf.addRow("User:", self._user_edit)
+        cf.addRow("Password:", self._pw_edit)
+        cf.addRow("Database:", self._db_edit)
+        cf.addRow(self._schema_row_label, self._schema_edit)
+        root.addWidget(conn_box)
+
+        # ── SSH Tunnel ────────────────────────────────────────────────
+        self._ssh_box = QGroupBox("SSH Tunnel")
+        self._ssh_box.setCheckable(True)
+        self._ssh_box.setChecked(False)
+        sf = QFormLayout(self._ssh_box)
+        sf.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        sf.setSpacing(8)
+
+        self._ssh_host_edit = QLineEdit()
+        self._ssh_port_spin = QSpinBox()
+        self._ssh_port_spin.setRange(1, 65535)
+        self._ssh_port_spin.setValue(22)
+        self._ssh_user_edit = QLineEdit()
+
+        # Auth type (inline radio-like toggle using combo for simplicity)
+        from PySide6.QtWidgets import QComboBox as _CB
+        self._ssh_auth_combo = _CB()
+        self._ssh_auth_combo.addItems(["Password", "Key File"])
+        self._ssh_auth_combo.currentIndexChanged.connect(self._on_ssh_auth_changed)
+
+        self._ssh_pw_edit = QLineEdit()
+        self._ssh_pw_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._ssh_key_row_lbl = QLabel("Key File:")
+        self._ssh_key_edit = QLineEdit()
+        self._ssh_key_edit.setPlaceholderText("path to private key (.pem / id_rsa …)")
+        self._ssh_key_browse_btn = QPushButton("…")
+        self._ssh_key_browse_btn.setFixedWidth(32)
+        self._ssh_key_browse_btn.clicked.connect(self._browse_key_file)
+
+        key_row = QWidget()
+        kl = QHBoxLayout(key_row)
+        kl.setContentsMargins(0, 0, 0, 0)
+        kl.setSpacing(4)
+        kl.addWidget(self._ssh_key_edit, stretch=1)
+        kl.addWidget(self._ssh_key_browse_btn)
+
+        self._ssh_key_row_lbl.setVisible(False)
+        key_row.setVisible(False)
+        self._ssh_key_row_widget = key_row
+
+        sf.addRow("SSH Host:", self._ssh_host_edit)
+        sf.addRow("SSH Port:", self._ssh_port_spin)
+        sf.addRow("SSH User:", self._ssh_user_edit)
+        sf.addRow("Auth Type:", self._ssh_auth_combo)
+        sf.addRow("SSH Password:", self._ssh_pw_edit)
+        sf.addRow(self._ssh_key_row_lbl, self._ssh_key_row_widget)
+        root.addWidget(self._ssh_box)
+
+        # ── Status ────────────────────────────────────────────────────
+        self._status_lbl = QLabel("")
+        self._status_lbl.setStyleSheet("color: #888; font-size: 11px;")
+        root.addWidget(self._status_lbl)
+
+        # ── Buttons ───────────────────────────────────────────────────
+        self._test_btn = QPushButton("⚡  Test Connection")
+        self._test_btn.setStyleSheet(_BTN_BLUE)
+        self._test_btn.clicked.connect(self._on_test)
+
+        self._save_btn = QPushButton("✔  Save")
+        self._save_btn.setStyleSheet(_BTN_GREEN)
+        self._save_btn.clicked.connect(self.accept)
+
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+
+        btn_row = QHBoxLayout()
+        btn_row.addWidget(cancel_btn)
+        btn_row.addStretch()
+        btn_row.addWidget(self._test_btn)
+        btn_row.addWidget(self._save_btn)
+        root.addLayout(btn_row)
+
+    # ------------------------------------------------------------------
+    # Populate (edit mode)
+    # ------------------------------------------------------------------
+
+    def _populate(self, conn) -> None:
+        self._name_edit.setText(conn.name)
+        idx = 0 if conn.db_type == "mysql" else 1
+        self._type_combo.setCurrentIndex(idx)
+        self._host_edit.setText(conn.host)
+        self._port_spin.setValue(conn.port)
+        self._user_edit.setText(conn.user)
+        # Password left blank — tooltip explains
+        self._db_edit.setText(conn.database)
+        self._schema_edit.setText(conn.schema or "public")
+
+        ssh = conn.ssh
+        self._ssh_box.setChecked(ssh.enabled)
+        self._ssh_host_edit.setText(ssh.host)
+        self._ssh_port_spin.setValue(ssh.port)
+        self._ssh_user_edit.setText(ssh.user)
+        self._ssh_auth_combo.setCurrentIndex(0 if ssh.auth_type == "password" else 1)
+        self._ssh_key_edit.setText(ssh.key_path)
+
+    # ------------------------------------------------------------------
+    # Type / auth change handlers
+    # ------------------------------------------------------------------
+
+    def _on_type_changed(self, idx: int) -> None:
+        is_pg = idx == 1
+        self._schema_edit.setVisible(is_pg)
+        self._schema_row_label.setVisible(is_pg)
+        self._port_spin.setValue(5432 if is_pg else 3306)
+
+    def _on_ssh_auth_changed(self, idx: int) -> None:
+        use_key = idx == 1
+        self._ssh_pw_edit.setVisible(not use_key)
+        self._ssh_key_row_lbl.setVisible(use_key)
+        self._ssh_key_row_widget.setVisible(use_key)
+
+    def _browse_key_file(self) -> None:
+        from PySide6.QtWidgets import QFileDialog
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select Private Key File", "", "Key files (*.pem *.key *id_rsa *id_ed25519);;All files (*)"
+        )
+        if path:
+            self._ssh_key_edit.setText(path)
+
+    # ------------------------------------------------------------------
+    # Test button
+    # ------------------------------------------------------------------
+
+    def _on_test(self) -> None:
+        conn = self._build_connection(test_only=True)
+        if conn is None:
+            return
+        try:
+            from app.utils.connection_registry import ConnectionRegistry
+            tmp = ConnectionRegistry.__new__(ConnectionRegistry)
+            tmp._store = self._registry._store
+            tmp._connectors = {}
+            connector = tmp._make_connector(conn)
+            connector.connect()
+            tables = connector.get_tables()
+            connector.disconnect()
+            self._status("ok", f"Connected — {len(tables)} table(s) visible.")
+        except Exception as exc:
+            logger.error(f"Test connection failed: {exc}")
+            self._status("error", str(exc)[:140])
+
+    # ------------------------------------------------------------------
+    # Accept (Save)
+    # ------------------------------------------------------------------
+
+    def accept(self) -> None:
+        conn = self._build_connection()
+        if conn is None:
+            return
+        try:
+            if self._edit_conn and self._edit_conn.name != conn.name:
+                self._registry.rename_connection(self._edit_conn.name, conn)
+            else:
+                self._registry.save_connection(conn)
+        except Exception as exc:
+            QMessageBox.critical(self, "Save Failed", str(exc))
+            return
+        super().accept()
+
+    # ------------------------------------------------------------------
+    # Build Connection from form fields
+    # ------------------------------------------------------------------
+
+    def _build_connection(self, test_only: bool = False):
+        from app.models.connection import Connection
+        from app.models.ssh_config import SSHConfig
+
+        name = self._name_edit.text().strip()
+        if not name:
+            self._status("error", "Name is required.")
+            return None
+
+        db_type = "mysql" if self._type_combo.currentIndex() == 0 else "postgres"
+        host = self._host_edit.text().strip()
+        port = self._port_spin.value()
+        user = self._user_edit.text().strip()
+        pw = self._pw_edit.text()
+        database = self._db_edit.text().strip()
+        schema = self._schema_edit.text().strip() or "public"
+
+        # In edit mode with blank password, keep the existing password
+        if not pw and self._edit_conn and not test_only:
+            existing = self._registry.get_connection(self._edit_conn.name)
+            pw = existing.password if existing else ""
+
+        ssh_enabled = self._ssh_box.isChecked()
+        ssh = SSHConfig(
+            enabled=ssh_enabled,
+            host=self._ssh_host_edit.text().strip(),
+            port=self._ssh_port_spin.value(),
+            user=self._ssh_user_edit.text().strip(),
+            auth_type="password" if self._ssh_auth_combo.currentIndex() == 0 else "key",
+            password=self._ssh_pw_edit.text(),
+            key_path=self._ssh_key_edit.text().strip(),
+        )
+
+        return Connection(
+            name=name,
+            db_type=db_type,
+            host=host,
+            port=port,
+            user=user,
+            password=pw,
+            database=database,
+            schema=schema,
+            ssh=ssh,
+        )
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    def _status(self, kind: str, msg: str) -> None:
+        colors = {"ok": "#28a745", "error": "#dc3545", "info": "#f0a500"}
+        self._status_lbl.setStyleSheet(
+            f"color: {colors.get(kind, '#888')}; font-size: 11px;"
+        )
+        self._status_lbl.setText(msg)
+

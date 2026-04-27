@@ -1,12 +1,30 @@
 """
-Encrypted local credential storage for Pump connection profiles.
+Encrypted local credential storage for named database connections.
 
-Passwords are XOR-encrypted with a keystream derived from a machine-local
-random key stored in _pump.key.  The named profiles are kept in
-_saved_connections.json.  Both files live in the project root next to main.py.
+Passwords and SSH passwords are XOR-encrypted with a keystream derived
+from a machine-local random key stored in _pump.key.  The connections are
+kept in _saved_connections.json.  Both files live in the project root.
 
-This is lightweight local-storage protection (not a network security
-boundary).  The key never leaves the machine.
+Storage format (v2):
+{
+  "_format": "v2",
+  "Connection Name": {
+    "db_type": "mysql" | "postgres",
+    "host": "...", "port": 3306, "user": "...",
+    "encrypted_password": "...",
+    "database": "...", "schema": "public",
+    "ssh": {
+      "enabled": false, "host": "", "port": 22, "user": "",
+      "auth_type": "password",
+      "encrypted_password": "...",
+      "key_path": "..."
+    }
+  }
+}
+
+On first load, a v1 file (keyed as {profile: {mysql: {...}, pg: {...}}}) is
+auto-migrated: each pair becomes two separate connections named
+"{profile} - MySQL" and "{profile} - PostgreSQL".
 """
 from __future__ import annotations
 
@@ -16,18 +34,21 @@ import json
 import secrets
 from pathlib import Path
 
+from app.models.connection import Connection
+from app.models.ssh_config import SSHConfig
+
 _ROOT = Path(__file__).parent.parent.parent   # project root
 
 
 class CredentialsStore:
-    """Singleton-friendly encrypted profile store."""
+    """Encrypted named-connection store."""
 
     _KEY_FILE   = _ROOT / "_pump.key"
     _STORE_FILE = _ROOT / "_saved_connections.json"
 
     def __init__(self) -> None:
-        self._key      = self._load_or_create_key()
-        self._profiles = self._load_profiles()
+        self._key   = self._load_or_create_key()
+        self._store = self._load_store()
 
     # ------------------------------------------------------------------
     # Key management
@@ -75,47 +96,183 @@ class CredentialsStore:
             return ""
 
     # ------------------------------------------------------------------
-    # Profile persistence
+    # Persistence
     # ------------------------------------------------------------------
 
-    def _load_profiles(self) -> dict:
+    def _load_store(self) -> dict:
+        """Load v2 store, migrating from v1 if necessary."""
         try:
             if self._STORE_FILE.exists():
-                return json.loads(self._STORE_FILE.read_text(encoding="utf-8"))
+                data = json.loads(self._STORE_FILE.read_text(encoding="utf-8"))
+                if data.get("_format") == "v2":
+                    return data
+                # v1 migration
+                return self._migrate_v1(data)
         except Exception:
             pass
-        return {}
+        return {"_format": "v2"}
 
-    def _save_profiles(self) -> None:
+    def _migrate_v1(self, old: dict) -> dict:
+        """Convert legacy {profile: {mysql, pg}} format to v2."""
+        new: dict = {"_format": "v2"}
+        for profile_name, entry in old.items():
+            if not isinstance(entry, dict):
+                continue
+            mysql = entry.get("mysql", {})
+            pg    = entry.get("pg", {})
+            if mysql and any(mysql.get(k) for k in ("host", "user", "database")):
+                m_name = f"{profile_name} - MySQL"
+                new[m_name] = {
+                    "db_type": "mysql",
+                    "host": mysql.get("host", "localhost"),
+                    "port": int(mysql.get("port", 3306)),
+                    "user": mysql.get("user", ""),
+                    "encrypted_password": mysql.get("password", ""),  # already encrypted
+                    "database": mysql.get("database", ""),
+                    "schema": "public",
+                    "ssh": _empty_ssh_dict(),
+                }
+            if pg and any(pg.get(k) for k in ("host", "user", "database")):
+                p_name = f"{profile_name} - PostgreSQL"
+                new[p_name] = {
+                    "db_type": "postgres",
+                    "host": pg.get("host", "localhost"),
+                    "port": int(pg.get("port", 5432)),
+                    "user": pg.get("user", ""),
+                    "encrypted_password": pg.get("password", ""),
+                    "database": pg.get("database", ""),
+                    "schema": pg.get("schema", "public"),
+                    "ssh": _empty_ssh_dict(),
+                }
+        # Persist the migrated store immediately
+        self._STORE_FILE.write_text(json.dumps(new, indent=2), encoding="utf-8")
+        return new
+
+    def _save_store(self) -> None:
         self._STORE_FILE.write_text(
-            json.dumps(self._profiles, indent=2), encoding="utf-8"
+            json.dumps(self._store, indent=2), encoding="utf-8"
         )
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
 
+    def list_connections(self) -> list[str]:
+        return sorted(k for k in self._store if k != "_format")
+
+    # Back-compat alias used by old connection_dialog.py
     def list_profiles(self) -> list[str]:
-        return sorted(self._profiles.keys())
+        return self.list_connections()
+
+    def save_connection(self, conn: Connection) -> None:
+        """Persist a named connection.  Passwords are encrypted at rest."""
+        ssh_dict = {
+            "enabled": conn.ssh.enabled,
+            "host": conn.ssh.host,
+            "port": conn.ssh.port,
+            "user": conn.ssh.user,
+            "auth_type": conn.ssh.auth_type,
+            "encrypted_password": self._encrypt(conn.ssh.password),
+            "key_path": conn.ssh.key_path,
+        }
+        self._store[conn.name] = {
+            "db_type": conn.db_type,
+            "host": conn.host,
+            "port": conn.port,
+            "user": conn.user,
+            "encrypted_password": self._encrypt(conn.password),
+            "database": conn.database,
+            "schema": conn.schema,
+            "ssh": ssh_dict,
+        }
+        self._save_store()
+
+    def load_connection(self, name: str) -> Connection | None:
+        """Return a Connection with decrypted passwords, or None if not found."""
+        entry = self._store.get(name)
+        if not entry or not isinstance(entry, dict):
+            return None
+        ssh_raw = entry.get("ssh", {})
+        ssh = SSHConfig(
+            enabled=bool(ssh_raw.get("enabled", False)),
+            host=ssh_raw.get("host", ""),
+            port=int(ssh_raw.get("port", 22)),
+            user=ssh_raw.get("user", ""),
+            auth_type=ssh_raw.get("auth_type", "password"),
+            password=self._decrypt(ssh_raw.get("encrypted_password", "")),
+            key_path=ssh_raw.get("key_path", ""),
+        )
+        return Connection(
+            name=name,
+            db_type=entry.get("db_type", "mysql"),
+            host=entry.get("host", "localhost"),
+            port=int(entry.get("port", 3306)),
+            user=entry.get("user", ""),
+            password=self._decrypt(entry.get("encrypted_password", "")),
+            database=entry.get("database", ""),
+            schema=entry.get("schema", "public"),
+            ssh=ssh,
+        )
+
+    def delete_connection(self, name: str) -> None:
+        if name in self._store:
+            del self._store[name]
+            self._save_store()
+
+    # Back-compat alias used by old connection_dialog.py
+    def delete_profile(self, name: str) -> None:
+        self.delete_connection(name)
+
+    # ------------------------------------------------------------------
+    # Legacy save_profile shim — kept so old SingleConnectionDialog code
+    # does not break while we transition the UI.
+    # ------------------------------------------------------------------
 
     def save_profile(self, name: str, mysql: dict, pg: dict) -> None:
-        """Persist a named profile.  Passwords are encrypted at rest."""
-        self._profiles[name] = {
-            "mysql": {**mysql, "password": self._encrypt(mysql.get("password", ""))},
-            "pg":    {**pg,    "password": self._encrypt(pg.get("password", ""))},
-        }
-        self._save_profiles()
+        """Legacy API: save a paired MySQL+PostgreSQL profile as two connections."""
+        from app.models.connection import Connection
+        from app.models.ssh_config import SSHConfig
+        if mysql and any(mysql.get(k) for k in ("host", "user", "database")):
+            m = Connection(
+                name=f"{name} - MySQL",
+                db_type="mysql",
+                host=mysql.get("host", "localhost"),
+                port=int(mysql.get("port", 3306)),
+                user=mysql.get("user", ""),
+                password=mysql.get("password", ""),
+                database=mysql.get("database", ""),
+                schema="public",
+            )
+            self.save_connection(m)
+        if pg and any(pg.get(k) for k in ("host", "user", "database")):
+            p = Connection(
+                name=f"{name} - PostgreSQL",
+                db_type="postgres",
+                host=pg.get("host", "localhost"),
+                port=int(pg.get("port", 5432)),
+                user=pg.get("user", ""),
+                password=pg.get("password", ""),
+                database=pg.get("database", ""),
+                schema=pg.get("schema", "public"),
+            )
+            self.save_connection(p)
 
     def load_profile(self, name: str) -> tuple[dict, dict] | None:
-        """Return (mysql_dict, pg_dict) with decrypted passwords, or None."""
-        entry = self._profiles.get(name)
-        if not entry:
+        """Legacy API: try to load paired profile; looks for '{name} - MySQL' etc."""
+        m = self.load_connection(f"{name} - MySQL")
+        p = self.load_connection(f"{name} - PostgreSQL")
+        if m is None and p is None:
             return None
-        mysql = {**entry["mysql"], "password": self._decrypt(entry["mysql"].get("password", ""))}
-        pg    = {**entry["pg"],    "password": self._decrypt(entry["pg"].get("password", ""))}
-        return mysql, pg
+        def _to_dict(c: Connection | None, default_port: int) -> dict:
+            if c is None:
+                return {"host": "localhost", "port": default_port, "user": "", "password": "", "database": "", "schema": "public"}
+            return {"host": c.host, "port": c.port, "user": c.user, "password": c.password, "database": c.database, "schema": c.schema}
+        return _to_dict(m, 3306), _to_dict(p, 5432)
 
-    def delete_profile(self, name: str) -> None:
-        if name in self._profiles:
-            del self._profiles[name]
-            self._save_profiles()
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _empty_ssh_dict() -> dict:
+    return {"enabled": False, "host": "", "port": 22, "user": "", "auth_type": "password", "encrypted_password": "", "key_path": ""}

@@ -1,6 +1,7 @@
 """
 MySQL database connector.
 Wraps mysql-connector-python and queries information_schema for introspection.
+Supports optional SSH tunneling via sshtunnel/paramiko.
 """
 from __future__ import annotations
 
@@ -22,23 +23,35 @@ class MySQLConnector(BaseConnector):
         user: str,
         password: str,
         database: str,
+        ssh_config=None,  # app.models.ssh_config.SSHConfig | None
     ) -> None:
         self._host = host
         self._port = port
         self._user = user
         self._password = password
         self._database = database
+        self._ssh_config = ssh_config
         self._conn: MySQLConnection | None = None
+        self._tunnel = None  # SSHTunnelForwarder instance
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
 
     def connect(self) -> None:
-        """Open a connection to the MySQL server."""
+        """Open a connection to the MySQL server (via SSH tunnel if configured)."""
+        connect_host = self._host
+        connect_port = self._port
+
+        if self._ssh_config and self._ssh_config.enabled:
+            self._tunnel = _open_ssh_tunnel(self._ssh_config, self._host, self._port)
+            self._tunnel.start()
+            connect_host = "127.0.0.1"
+            connect_port = self._tunnel.local_bind_port
+
         self._conn = mysql.connector.connect(
-            host=self._host,
-            port=self._port,
+            host=connect_host,
+            port=connect_port,
             user=self._user,
             password=self._password,
             database=self._database,
@@ -46,14 +59,20 @@ class MySQLConnector(BaseConnector):
         )
 
     def disconnect(self) -> None:
-        """Close the connection if open."""
+        """Close the connection and SSH tunnel if open."""
         if self._conn and self._conn.is_connected():
             self._conn.close()
         self._conn = None
+        if self._tunnel:
+            try:
+                self._tunnel.stop()
+            except Exception:
+                pass
+            self._tunnel = None
 
     def fork(self) -> "MySQLConnector":
         """Return a new independently-connected instance (safe for background threads)."""
-        inst = MySQLConnector(self._host, self._port, self._user, self._password, self._database)
+        inst = MySQLConnector(self._host, self._port, self._user, self._password, self._database, self._ssh_config)
         inst.connect()
         return inst
 
@@ -239,21 +258,41 @@ class MySQLConnector(BaseConnector):
 
     @classmethod
     def get_available_databases(
-        cls, host: str, port: int, user: str, password: str
+        cls,
+        host: str,
+        port: int,
+        user: str,
+        password: str,
+        ssh_config=None,
     ) -> list[str]:
         """Return user-accessible databases on the server, excluding system DBs."""
         import mysql.connector as _mc  # local import to keep top-level clean
         _SYSTEM = {"information_schema", "performance_schema", "mysql", "sys"}
-        conn = _mc.connect(
-            host=host, port=port, user=user, password=password,
-            connection_timeout=10,
-        )
+        tunnel = None
+        connect_host, connect_port = host, port
+        if ssh_config and ssh_config.enabled:
+            tunnel = _open_ssh_tunnel(ssh_config, host, port)
+            tunnel.start()
+            connect_host = "127.0.0.1"
+            connect_port = tunnel.local_bind_port
         try:
-            cur = conn.cursor()
-            cur.execute("SHOW DATABASES")
-            return [row[0] for row in cur.fetchall() if row[0] not in _SYSTEM]
+            conn = _mc.connect(
+                host=connect_host, port=connect_port,
+                user=user, password=password,
+                connection_timeout=10,
+            )
+            try:
+                cur = conn.cursor()
+                cur.execute("SHOW DATABASES")
+                return [row[0] for row in cur.fetchall() if row[0] not in _SYSTEM]
+            finally:
+                conn.close()
         finally:
-            conn.close()
+            if tunnel:
+                try:
+                    tunnel.stop()
+                except Exception:
+                    pass
 
     def drop_table(self, table: str) -> None:
         """DROP TABLE IF EXISTS for the named table in the current database."""
@@ -306,3 +345,24 @@ class MySQLConnector(BaseConnector):
             raise
         finally:
             cursor.close()
+
+
+# ---------------------------------------------------------------------------
+# SSH tunnel helper (shared by connector and class-level methods)
+# ---------------------------------------------------------------------------
+
+def _open_ssh_tunnel(ssh_config, remote_host: str, remote_port: int):
+    """Build an SSHTunnelForwarder for *ssh_config* → *remote_host*:*remote_port*."""
+    from sshtunnel import SSHTunnelForwarder  # type: ignore[import]
+
+    kwargs: dict = {
+        "ssh_address_or_host": (ssh_config.host, ssh_config.port),
+        "ssh_username": ssh_config.user,
+        "remote_bind_address": (remote_host, remote_port),
+    }
+    if ssh_config.auth_type == "key":
+        kwargs["ssh_pkey"] = ssh_config.key_path
+    else:
+        kwargs["ssh_password"] = ssh_config.password
+
+    return SSHTunnelForwarder(**kwargs)

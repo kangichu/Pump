@@ -249,7 +249,7 @@ class DependencyService:
                         next_queue.append(child)
 
             if layer:
-                layers.append(sorted(layer))
+                layers.append(layer)
             queue = next_queue
 
         # Any unvisited nodes are part of a cycle or downstream of one.

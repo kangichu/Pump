@@ -17,8 +17,10 @@ from __future__ import annotations
 from pathlib import Path
 import warnings
 
-from PySide6.QtCore import Qt, QThread, Signal, QObject
+from PySide6.QtCore import Qt, QThread, Signal, QObject, QTimer
+from PySide6.QtGui import QColor, QLinearGradient, QPainter
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -45,16 +47,19 @@ from app.services.dependency_service import DependencyService
 from app.services.matching_service import MatchingService
 from app.services.migration_service import MigrationService, MigrationSummary
 from app.services.reverse_migration_service import ReverseMigrationService
+from app.services.multi_target_migration_service import MultiTargetMigrationService
 from app.ui.dialogs.connection_dialog import SingleConnectionDialog
 from app.ui.dialogs.mapping_dialog import MappingDialog
 from app.ui.dialogs.match_choice_dialog import MatchChoiceDialog, AUTO, MANUAL
 from app.ui.dialogs.migration_results_dialog import MigrationResultsDialog
-from app.ui.panels.connection_status_panel import ConnectionStatusPanel
+from app.ui.panels.connection_manager_panel import ConnectionManagerPanel
+from app.ui.panels.connection_status_panel import ConnectionStatusPanel  # legacy
 from app.ui.panels.info_panel import InfoPanel
 from app.ui.panels.log_panel import LogPanel
 from app.ui.panels.progress_panel import ProgressPanel
 from app.ui.panels.table_browser_panel import TableBrowserPanel
 from app.ui.panels.table_panel import TablePanel
+from app.utils.connection_registry import ConnectionRegistry
 from app.utils.logger import logger
 
 
@@ -66,52 +71,123 @@ class _MigrationWorker(QObject):
     table_start  = Signal(str, int)
     batch_done   = Signal(str, int, int)
     table_done   = Signal(str, int, int)
-    finished     = Signal(object)   # MigrationSummary
-    fatal_error  = Signal(str)      # hard-stop error message
+    finished     = Signal(object)   # list[MigrationSummary]
+    fatal_error  = Signal(str)
+    target_start = Signal(str, int, int)   # target_name, idx, total
+    target_done  = Signal(str, object)     # target_name, MigrationSummary
 
     def __init__(
         self,
-        mysql: MySQLConnector,
-        postgres: PostgresConnector,
+        registry: "ConnectionRegistry",
+        source_name: str,
+        target_names: list[str],
         config: MigrationConfig,
     ) -> None:
         super().__init__()
-        self._mysql = mysql
-        self._postgres = postgres
+        self._registry = registry
+        self._source_name = source_name
+        self._target_names = target_names
         self._config = config
+        self._cancel_requested = False
+
+    def cancel(self) -> None:
+        """Signal that the migration should be cancelled."""
+        self._cancel_requested = True
+
+    def _cancel_check(self) -> bool:
+        """Check if cancellation has been requested (called from migration service)."""
+        return self._cancel_requested
 
     def run(self) -> None:
-        if getattr(self._config, "direction", "mysql_to_pg") == "pg_to_mysql":
-            svc = ReverseMigrationService(
-                self._postgres,
-                self._mysql,
-                self._config,
-                on_table_start=self.table_start.emit,
-                on_batch_done=self.batch_done.emit,
-                on_table_done=self.table_done.emit,
-            )
-        else:
-            svc = MigrationService(
-                self._mysql,
-                self._postgres,
-                self._config,
-                on_table_start=self.table_start.emit,
-                on_batch_done=self.batch_done.emit,
-                on_table_done=self.table_done.emit,
-            )
         try:
-            summary = svc.run()
-            self.finished.emit(summary)
+            source = self._registry.get_connector(self._source_name)
+            source_type = self._registry.db_type_of(self._source_name)
+        except Exception as exc:
+            self.fatal_error.emit(f"Source connector not available: {exc}")
+            self.finished.emit([])
+            return
+
+        targets = []
+        for name in self._target_names:
+            try:
+                connector = self._registry.get_connector(name)
+                db_type = self._registry.db_type_of(name)
+                targets.append((connector, name, db_type))
+            except Exception as exc:
+                logger.error(f"Target '{name}' connector not available: {exc}")
+
+        if not targets:
+            self.fatal_error.emit("No target connectors available.")
+            self.finished.emit([])
+            return
+
+        svc = MultiTargetMigrationService(
+            source=source,
+            source_name=self._source_name,
+            source_type=source_type,
+            targets=targets,
+            config=self._config,
+            on_target_start=self.target_start.emit,
+            on_target_done=self.target_done.emit,
+            on_table_start=self.table_start.emit,
+            on_batch_done=self.batch_done.emit,
+            on_table_done=self.table_done.emit,
+            cancel_check=self._cancel_check,
+        )
+        try:
+            summaries = svc.run()
+            self.finished.emit(summaries)
         except RuntimeError as exc:
-            # Hard-stop errors (e.g. FK disable failed) — surface to the user
             logger.error(f"Migration aborted: {exc}")
             self.fatal_error.emit(str(exc))
-            from app.services.migration_service import MigrationSummary
-            self.finished.emit(MigrationSummary())
+            self.finished.emit([])
         except Exception as exc:
             logger.error(f"Migration crashed: {exc}", exc_info=True)
-            from app.services.migration_service import MigrationSummary
-            self.finished.emit(MigrationSummary())
+            self.finished.emit([])
+
+
+# ---------------------------------------------------------------------------
+# Busy indicator — animated progress bar in the status bar
+# ---------------------------------------------------------------------------
+
+class _BusyBar(QWidget):
+    """Slim indeterminate progress bar that pulses a highlight block left→right."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(3)
+        self._pos: float = 0.0
+        self._timer = QTimer(self)
+        self._timer.setInterval(16)  # ~60 fps
+        self._timer.timeout.connect(self._tick)
+        self.hide()
+
+    def start(self) -> None:
+        self._pos = 0.0
+        self.show()
+        self._timer.start()
+
+    def stop(self) -> None:
+        self._timer.stop()
+        self.hide()
+
+    def _tick(self) -> None:
+        self._pos = (self._pos + 0.008) % 1.2
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # type: ignore[override]
+        w = self.width()
+        painter = QPainter(self)
+        painter.fillRect(0, 0, w, self.height(), QColor("#1a1d2e"))
+        block_w = int(w * 0.35)
+        x = int((self._pos - 0.35) * w)
+        grad = QLinearGradient(x, 0, x + block_w, 0)
+        grad.setColorAt(0.0, QColor(0, 0, 0, 0))
+        grad.setColorAt(0.3, QColor("#4e9eff"))
+        grad.setColorAt(0.7, QColor("#4e9eff"))
+        grad.setColorAt(1.0, QColor(0, 0, 0, 0))
+        painter.fillRect(x, 0, block_w, self.height(), grad)
+        painter.end()
 
 
 # ---------------------------------------------------------------------------
@@ -158,18 +234,16 @@ class MainWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Pump — MySQL → PostgreSQL Migration Tool")
+        self.setWindowTitle("Pump — Database Migration Tool")
         self.resize(1280, 800)
 
-        self._mysql: MySQLConnector | None = None
-        self._postgres: PostgresConnector | None = None
+        self._registry = ConnectionRegistry()
         self._config = MigrationConfig()
         self._match_results = []
         self._layer_map: dict[str, int] = {}
         self._migration_thread: QThread | None = None
         self._worker: _MigrationWorker | None = None
-        self._has_matched: bool = False   # gate for pump
-        self._direction: str = "mysql_to_pg"  # updated by direction combo
+        self._has_matched: bool = False
         self._last_summary: MigrationSummary | None = None
 
         self._build_ui()
@@ -181,14 +255,10 @@ class MainWindow(QMainWindow):
 
     def _build_ui(self) -> None:
         # ── Panels / pages ────────────────────────────────────────────
-        self._conn_panel = ConnectionStatusPanel()
-        self._conn_panel.mysql_connected.connect(self._on_mysql_connected)
-        self._conn_panel.pg_connected.connect(self._on_pg_connected)
-        self._conn_panel.connected.connect(self._on_connected)
-        self._conn_panel.edit_mysql_requested.connect(self._open_mysql_dialog)
-        self._conn_panel.edit_pg_requested.connect(self._open_pg_dialog)
-        self._conn_panel.mysql_disconnected.connect(self._on_mysql_disconnected)
-        self._conn_panel.pg_disconnected.connect(self._on_pg_disconnected)
+        self._conn_panel = ConnectionManagerPanel(self._registry)
+        self._conn_panel.connection_updated.connect(self._on_connections_updated)
+        self._conn_panel.busy_requested.connect(self._start_busy)
+        self._conn_panel.busy_done.connect(self._stop_busy)
 
         self._browser_panel = TableBrowserPanel()
         self._table_panel = TablePanel()
@@ -212,7 +282,7 @@ class MainWindow(QMainWindow):
             "color: #e8ecf8; font-size: 17px; font-weight: bold;"
             " padding: 18px 0 2px 0; background: transparent;"
         )
-        _sub = QLabel("MySQL → PostgreSQL")
+        _sub = QLabel("Database Migration")
         _sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
         _sub.setStyleSheet("color: #5a6070; font-size: 10px; padding-bottom: 14px; background: transparent;")
 
@@ -232,10 +302,11 @@ class MainWindow(QMainWindow):
         sep.setFrameShape(QFrame.Shape.HLine)
         sep.setStyleSheet("color: #2a2d40; margin: 6px 12px;")
 
-        self._status_mysql = QLabel("MySQL:  —")
-        self._status_pg    = QLabel("PG:  —")
-        for lbl in (self._status_mysql, self._status_pg):
+        self._status_source = QLabel("Source: —")
+        self._status_targets = QLabel("Targets: —")
+        for lbl in (self._status_source, self._status_targets):
             lbl.setStyleSheet("color: #555568; font-size: 10px; padding: 3px 16px; background: transparent;")
+            lbl.setWordWrap(True)
 
         sidebar_layout = QVBoxLayout(sidebar)
         sidebar_layout.setContentsMargins(0, 0, 0, 12)
@@ -247,13 +318,13 @@ class MainWindow(QMainWindow):
         sidebar_layout.addWidget(self._nav_browse)
         sidebar_layout.addWidget(self._nav_migrate)
         sidebar_layout.addStretch()
-        sidebar_layout.addWidget(self._status_mysql)
-        sidebar_layout.addWidget(self._status_pg)
+        sidebar_layout.addWidget(self._status_source)
+        sidebar_layout.addWidget(self._status_targets)
 
         # ── Stacked pages ─────────────────────────────────────────────
         self._stack = QStackedWidget()
 
-        # Page 0 – Connections (status card)
+        # Page 0 – Connections (manager)
         self._stack.addWidget(self._conn_panel)
 
         # Page 1 – Browse
@@ -263,7 +334,7 @@ class MainWindow(QMainWindow):
         bl.addWidget(self._browser_panel)
         self._stack.addWidget(browse_page)
 
-        # Page 2 – Migrate
+        # Page 2 – Migrate (toolbar + table + progress)
         migrate_page = QWidget()
         ml = QVBoxLayout(migrate_page)
         ml.setContentsMargins(4, 4, 4, 4)
@@ -285,51 +356,187 @@ class MainWindow(QMainWindow):
         self._stack.addWidget(migrate_page)
 
         # ── Root layout ───────────────────────────────────────────────
+        # Shared source/target bar sits above the stack, visible on Browse + Migrate
+        self._source_target_bar = self._build_source_target_bar()
+        self._source_target_bar.setVisible(False)  # hidden on Connections page (default)
+
+        right_container = QWidget()
+        right_vbox = QVBoxLayout(right_container)
+        right_vbox.setContentsMargins(0, 0, 0, 0)
+        right_vbox.setSpacing(0)
+        right_vbox.addWidget(self._source_target_bar)
+        right_vbox.addWidget(self._stack, stretch=1)
+
         root = QWidget()
         root_layout = QHBoxLayout(root)
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
         root_layout.addWidget(sidebar)
-        root_layout.addWidget(self._stack, stretch=1)
+        root_layout.addWidget(right_container, stretch=1)
 
         self.setCentralWidget(root)
-        self.setStatusBar(QStatusBar())
+
+        # ── Status bar with busy indicator ────────────────────────────
+        status_bar = QStatusBar()
+        self._busy_bar = _BusyBar()
+        self._busy_bar.setMinimumWidth(200)
+        self._busy_label = QLabel("")
+        self._busy_label.setStyleSheet("color: #7090c0; font-size: 11px; padding: 0 8px;")
+        status_bar.addPermanentWidget(self._busy_label)
+        status_bar.addPermanentWidget(self._busy_bar)
+        self.setStatusBar(status_bar)
 
     def _on_nav_changed(self, idx: int) -> None:
         self._stack.setCurrentIndex(idx)
+        # Show source/target bar on Browse (1) and Migrate (2), hide on Connections (0)
+        self._source_target_bar.setVisible(idx != 0)
+        if idx in (1, 2):
+            self._refresh_source_target_combos()
 
     # ------------------------------------------------------------------
-    # Connection dialog flow
+    # Source / target selection bar
+    # ------------------------------------------------------------------
+
+    def _build_source_target_bar(self) -> QWidget:
+        from PySide6.QtWidgets import QListWidget, QListWidgetItem
+
+        bar = QWidget()
+        bl = QHBoxLayout(bar)
+        bl.setContentsMargins(4, 4, 4, 4)
+        bl.setSpacing(12)
+
+        bl.addWidget(QLabel("Source:"))
+        self._source_combo = QComboBox()
+        self._source_combo.setMinimumWidth(180)
+        self._source_combo.setToolTip("Active source connection")
+        bl.addWidget(self._source_combo)
+
+        bl.addSpacing(16)
+        bl.addWidget(QLabel("Targets:"))
+
+        self._targets_list = QListWidget()
+        self._targets_list.setFixedHeight(70)
+        self._targets_list.setMinimumWidth(220)
+        self._targets_list.setToolTip("Select one or more target connections")
+        bl.addWidget(self._targets_list)
+
+        self._activate_btn = QPushButton("⚡  Activate Connections")
+        self._activate_btn.clicked.connect(self._on_activate_connections)
+        bl.addWidget(self._activate_btn)
+        bl.addStretch()
+
+        return bar
+
+    def _refresh_source_target_combos(self) -> None:
+        from PySide6.QtWidgets import QListWidgetItem
+        names = self._registry.list_connections()
+        # Source combo
+        current_src = self._source_combo.currentText()
+        self._source_combo.clear()
+        self._source_combo.addItems(names)
+        if current_src in names:
+            self._source_combo.setCurrentText(current_src)
+        # Targets list (checkboxes)
+        checked = {
+            self._targets_list.item(i).text()
+            for i in range(self._targets_list.count())
+            if self._targets_list.item(i).checkState() == Qt.CheckState.Checked
+        }
+        self._targets_list.clear()
+        for name in names:
+            item = QListWidgetItem(name)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(
+                Qt.CheckState.Checked if name in checked else Qt.CheckState.Unchecked
+            )
+            self._targets_list.addItem(item)
+
+    def _on_connections_updated(self) -> None:
+        """Called when ConnectionManagerPanel emits connection_updated."""
+        self._refresh_source_target_combos()
+
+    def _on_activate_connections(self) -> None:
+        """Open (connect) source and all checked target connections."""
+        source_name = self._source_combo.currentText()
+        target_names = [
+            self._targets_list.item(i).text()
+            for i in range(self._targets_list.count())
+            if self._targets_list.item(i).checkState() == Qt.CheckState.Checked
+        ]
+        if not source_name:
+            QMessageBox.warning(self, "No Source", "Select a source connection first.")
+            return
+        if not target_names:
+            QMessageBox.warning(self, "No Targets", "Check at least one target connection.")
+            return
+
+        self._start_busy(f"Connecting to {source_name} + {len(target_names)} target(s)…")
+        try:
+            errors = []
+            try:
+                self._registry.connect(source_name)
+            except Exception as exc:
+                errors.append(f"Source '{source_name}': {exc}")
+            for name in target_names:
+                try:
+                    self._registry.connect(name)
+                except Exception as exc:
+                    errors.append(f"Target '{name}': {exc}")
+        finally:
+            self._stop_busy()
+
+        if errors:
+            QMessageBox.warning(self, "Connection Errors", "\n".join(errors))
+        else:
+            n = len(target_names)
+            self.statusBar().showMessage(
+                f"Activated: source='{source_name}', {n} target(s)", 5000
+            )
+            self._status_source.setText(f"Src: {source_name}")
+            self._status_source.setStyleSheet(
+                "color: #28a745; font-size: 10px; padding: 3px 16px; background: transparent;"
+            )
+            self._status_targets.setText(f"Tgt: {n} conn.")
+            self._status_targets.setStyleSheet(
+                "color: #28a745; font-size: 10px; padding: 3px 16px; background: transparent;"
+            )
+            self._match_btn.setEnabled(True)
+            self._dep_btn.setEnabled(True)
+            self._map_btn.setEnabled(True)
+            # Update browser panel
+            try:
+                self._browser_panel.set_source(self._registry.get_connector(source_name))
+            except Exception:
+                pass
+            if target_names:
+                try:
+                    self._browser_panel.set_target(self._registry.get_connector(target_names[0]))
+                except Exception:
+                    pass
+
+        self._conn_panel.refresh()
+
+    def _selected_source_name(self) -> str:
+        return self._source_combo.currentText()
+
+    def _selected_target_names(self) -> list[str]:
+        return [
+            self._targets_list.item(i).text()
+            for i in range(self._targets_list.count())
+            if self._targets_list.item(i).checkState() == Qt.CheckState.Checked
+        ]
+
+    # ------------------------------------------------------------------
+    # Legacy connection dialog helpers (kept for potential direct use)
     # ------------------------------------------------------------------
 
     def _open_mysql_dialog(self) -> None:
-        """Open MySQL connection dialog independently."""
-        dlg = SingleConnectionDialog("mysql", prefill=self._conn_panel.get_mysql_prefill(), parent=self)
-        if dlg.exec() != SingleConnectionDialog.DialogCode.Accepted:
-            return
-        conn = dlg.connector
-        cfg = dlg.get_config()
-        if conn is None:
-            return
-        self._conn_panel.set_mysql(conn, cfg)
+        pass  # Replaced by ConnectionManagerPanel
 
     def _open_pg_dialog(self) -> None:
-        """Open PostgreSQL connection dialog independently."""
-        dlg = SingleConnectionDialog("pg", prefill=self._conn_panel.get_pg_prefill(), parent=self)
-        if dlg.exec() != SingleConnectionDialog.DialogCode.Accepted:
-            return
-        conn = dlg.connector
-        cfg = dlg.get_config()
-        if conn is None:
-            return
-        self._conn_panel.set_pg(conn, cfg)
+        pass  # Replaced by ConnectionManagerPanel
 
     def _build_toolbar(self) -> QWidget:
-        self._direction_combo = QComboBox()
-        self._direction_combo.addItem("MySQL → PostgreSQL", "mysql_to_pg")
-        self._direction_combo.addItem("PostgreSQL → MySQL", "pg_to_mysql")
-        self._direction_combo.currentIndexChanged.connect(self._on_direction_changed)
-
         self._match_btn = QPushButton("Auto Match Tables")
         self._match_btn.setEnabled(False)
         self._match_btn.clicked.connect(self._on_auto_match)
@@ -397,12 +604,19 @@ class MainWindow(QMainWindow):
         )
         self._pump_btn.clicked.connect(self._on_pump)
 
+        self._stop_btn = QPushButton("Stop")
+        self._stop_btn.setEnabled(False)
+        self._stop_btn.setFixedHeight(BTN_H)
+        self._stop_btn.setMinimumWidth(BTN_W)
+        self._stop_btn.setStyleSheet(
+            "QPushButton { background: #d90000; color: white; font-weight: bold; padding: 0 8px; } "
+            "QPushButton:disabled { background: #555; padding: 0 8px; }"
+        )
+        self._stop_btn.clicked.connect(self._on_stop)
+
         # ── Row 1: analysis tools ────────────────────────────────────
         row1 = QHBoxLayout()
         row1.setContentsMargins(0, 0, 0, 0)
-        row1.addWidget(QLabel("Direction:"))
-        row1.addWidget(self._direction_combo)
-        row1.addSpacing(8)
         row1.addWidget(self._match_btn)
         row1.addWidget(self._dep_btn)
         row1.addWidget(self._map_btn)
@@ -423,6 +637,7 @@ class MainWindow(QMainWindow):
         row2.addWidget(self._load_btn)
         row2.addSpacing(8)
         row2.addWidget(self._pump_btn)
+        row2.addWidget(self._stop_btn)
 
         vbox = QVBoxLayout()
         vbox.setContentsMargins(4, 6, 4, 6)
@@ -438,124 +653,79 @@ class MainWindow(QMainWindow):
         self._migrate_info.connect_logger(logger)
 
     # ------------------------------------------------------------------
-    # Slots: connection
+    # Busy indicator helpers
+    # ------------------------------------------------------------------
+
+    def _start_busy(self, message: str) -> None:
+        self._busy_label.setText(message)
+        self._busy_bar.start()
+        QApplication.processEvents()
+
+    def _stop_busy(self) -> None:
+        self._busy_bar.stop()
+        self._busy_label.setText("")
+
+    # ------------------------------------------------------------------
+    # Legacy connection slots (no-ops; kept so old signal wires don't crash)
     # ------------------------------------------------------------------
 
     def _on_mysql_connected(self, mysql: MySQLConnector) -> None:
-        self._status_mysql.setText("MySQL:  \u2713 Connected")
-        self._status_mysql.setStyleSheet(
-            "color: #28a745; font-size: 10px; padding: 3px 16px; background: transparent;"
-        )
-        self._browser_panel.set_mysql(mysql)
-        self._has_matched = False
+        pass
 
     def _on_pg_connected(self, postgres: PostgresConnector) -> None:
-        self._status_pg.setText("PG:  ✓ Connected")
-        self._status_pg.setStyleSheet(
-            "color: #28a745; font-size: 10px; padding: 3px 16px; background: transparent;"
-        )
-        self._browser_panel.set_pg(postgres)
-        self._has_matched = False
+        pass
 
     def _on_mysql_disconnected(self) -> None:
-        self._mysql = None
-        self._has_matched = False
-        self._status_mysql.setText("MySQL:  —")
-        self._status_mysql.setStyleSheet(
-            "color: #555568; font-size: 10px; padding: 3px 16px; background: transparent;"
-        )
-        self._match_btn.setEnabled(False)
-        self._dep_btn.setEnabled(False)
-        self._map_btn.setEnabled(False)
-        self._pump_btn.setEnabled(False)
-        logger.info("MySQL disconnected.")
+        pass
 
     def _on_pg_disconnected(self) -> None:
-        self._postgres = None
-        self._has_matched = False
-        self._status_pg.setText("PG:  —")
-        self._status_pg.setStyleSheet(
-            "color: #555568; font-size: 10px; padding: 3px 16px; background: transparent;"
-        )
-        self._match_btn.setEnabled(False)
-        self._dep_btn.setEnabled(False)
-        self._map_btn.setEnabled(False)
-        self._pump_btn.setEnabled(False)
-        logger.info("PostgreSQL disconnected.")
+        pass
 
     def _on_connected(self, mysql: MySQLConnector, postgres: PostgresConnector) -> None:
-        """Both DBs connected — enable migrate workflow and switch to Browse."""
-        self._mysql = mysql
-        self._postgres = postgres
-        self._has_matched = False
+        pass
 
-        # Wire table click → data preview in migrate info panel
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            try:
-                self._table_panel.table_clicked.disconnect()
-            except RuntimeError:
-                pass
-        self._table_panel.table_clicked.connect(
-            lambda t: self._migrate_info.load_table(mysql, t, "MySQL")
-        )
+    def _on_connected(self, mysql: MySQLConnector, postgres: PostgresConnector) -> None:
+        pass
 
-        # Wire FK relationship navigation
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            try:
-                self._migrate_info.table_navigate.disconnect()
-            except RuntimeError:
-                pass
-        self._migrate_info.table_navigate.connect(
-            lambda t: self._on_table_navigate(mysql, t)
-        )
+    def _get_active_source(self):
+        """Return the active source connector (or None)."""
+        name = self._selected_source_name() if hasattr(self, '_source_combo') else ""
+        if not name:
+            return None
+        return self._registry.get_connector(name) if self._registry.is_connected(name) else None
 
-        # Load tables and row counts for the migration mapping panel
-        try:
-            src_tables = mysql.get_tables()
-            row_counts = {}
-            for t in src_tables:
-                try:
-                    row_counts[t] = mysql.get_row_count(t)
-                except Exception:
-                    row_counts[t] = 0
-
-            self._table_panel.populate(src_tables, row_counts)
-        except Exception as exc:
-            logger.error(f"Failed to load tables: {exc}")
-            return
-
-        self._match_btn.setEnabled(True)
-        self._dep_btn.setEnabled(True)
-        self._map_btn.setEnabled(True)
-        self._pump_btn.setEnabled(True)
-
-        # Auto-navigate to Browse
-        self._nav_browse.setChecked(True)
-        self._stack.setCurrentIndex(1)
-        self.statusBar().showMessage(f"Connected — {len(src_tables)} source tables loaded.")
+    def _get_active_targets(self):
+        """Return list of active (connected) target connectors."""
+        names = self._selected_target_names() if hasattr(self, '_targets_list') else []
+        return [
+            self._registry.get_connector(n)
+            for n in names
+            if self._registry.is_connected(n)
+        ]
 
     # ------------------------------------------------------------------
     # Slots: toolbar actions
     # ------------------------------------------------------------------
 
-    def _on_table_navigate(self, mysql: MySQLConnector, table: str) -> None:
+    def _on_table_navigate(self, connector, table: str) -> None:
         """Navigate the table list to *table* and load its data + relations."""
         self._table_panel.navigate_to(table)
-        self._migrate_info.load_table(mysql, table, "MySQL")
+        self._migrate_info.load_table(connector, table, "source")
 
     def _on_auto_match(self) -> None:
-        if not self._mysql or not self._postgres:
+        src_conn = self._get_active_source()
+        if not src_conn:
+            QMessageBox.warning(self, "No Source", "Activate a source connection first.")
+            return
+        tgt_conns = self._get_active_targets()
+        if not tgt_conns:
+            QMessageBox.warning(self, "No Targets", "Activate at least one target connection.")
             return
         self._migrate_info.set_log_mode("Auto Match — running…")
+        self._start_busy("Auto-matching tables…")
         try:
-            if self._direction == "pg_to_mysql":
-                src = self._postgres.get_tables()
-                tgt = self._mysql.get_tables()
-            else:
-                src = self._mysql.get_tables()
-                tgt = self._postgres.get_tables()
+            src = src_conn.get_tables()
+            tgt = tgt_conns[0].get_tables()
             svc = MatchingService()
             svc.load_overrides(self._config.table_overrides, self._config.column_overrides)
             self._match_results = svc.match_tables(src, tgt)
@@ -564,32 +734,48 @@ class MainWindow(QMainWindow):
             logger.info(f"Auto-match complete: {matched}/{len(self._match_results)} tables matched.")
             self.statusBar().showMessage(f"Auto-match: {matched}/{len(self._match_results)} matched.")
             self._has_matched = True
+            row_counts = {}
+            for t in src:
+                try:
+                    row_counts[t] = src_conn.get_row_count(t)
+                except Exception:
+                    row_counts[t] = 0
+            self._table_panel.populate(src, row_counts)
+            self._table_panel.update_match(self._match_results)
+            self._pump_btn.setEnabled(True)
         except Exception as exc:
             logger.error(f"Auto match failed: {exc}")
+        finally:
+            self._stop_busy()
 
     def _on_analyze_deps(self) -> None:
-        src_connector = self._postgres if self._direction == "pg_to_mysql" else self._mysql
-        if not src_connector:
+        src_conn = self._get_active_source()
+        if not src_conn:
             return
         self._migrate_info.set_log_mode("Dependency Analysis — running…")
+        self._start_busy("Analyzing dependencies…")
         try:
             selected = self._table_panel.get_selected_tables()
-            svc = DependencyService(src_connector)
+            svc = DependencyService(src_conn)
             self._layer_map = svc.get_table_layer_map(selected)
             self._table_panel.update_layers(self._layer_map)
             num_layers = max(self._layer_map.values(), default=-1) + 1
-            logger.info(f"Dependency analysis complete: {num_layers} execution layers (live DB).")
+            logger.info(f"Dependency analysis complete: {num_layers} execution layers.")
             for cycle in svc.detected_cycles:
                 logger.warning(cycle)
             self.statusBar().showMessage(f"Dependencies: {num_layers} execution layers.")
         except Exception as exc:
             logger.error(f"Dependency analysis failed: {exc}")
+        finally:
+            self._stop_busy()
 
     def _on_map_overrides(self) -> None:
-        if not self._mysql or not self._postgres:
+        src_conn = self._get_active_source()
+        tgt_conns = self._get_active_targets()
+        if not src_conn or not tgt_conns:
             return
-        src = self._mysql.get_tables()
-        tgt = self._postgres.get_tables()
+        src = src_conn.get_tables()
+        tgt = tgt_conns[0].get_tables()
         dlg = MappingDialog(src, tgt, self._config.table_overrides, self)
         if dlg.exec() == MappingDialog.DialogCode.Accepted:
             self._config.table_overrides = dlg.get_overrides()
@@ -597,8 +783,15 @@ class MainWindow(QMainWindow):
             self._has_matched = True
 
     def _on_pump(self) -> None:
-        if not self._mysql or not self._postgres:
-            QMessageBox.warning(self, "Not Connected", "Connect to both databases first.")
+        source_name = self._selected_source_name() if hasattr(self, '_source_combo') else ""
+        target_names = self._selected_target_names() if hasattr(self, '_targets_list') else []
+
+        if not source_name or not self._registry.is_connected(source_name):
+            QMessageBox.warning(self, "No Source", "Activate a source connection first.")
+            return
+        active_targets = [n for n in target_names if self._registry.is_connected(n)]
+        if not active_targets:
+            QMessageBox.warning(self, "No Targets", "Activate at least one target connection.")
             return
 
         selected = self._table_panel.get_selected_tables()
@@ -613,27 +806,24 @@ class MainWindow(QMainWindow):
             if choice_dlg.choice == AUTO:
                 self._on_auto_match()
                 if not self._has_matched:
-                    return   # auto-match failed
+                    return
             elif choice_dlg.choice == MANUAL:
                 self._on_map_overrides()
                 if not self._has_matched:
-                    return   # dialog cancelled
+                    return
             else:
-                return   # Cancel
+                return
 
-        # Navigate to Migrate page so user sees progress
+        # Navigate to Migrate page
         self._nav_migrate.setChecked(True)
         self._stack.setCurrentIndex(2)
 
         dry = self._dry_run_cb.isChecked()
         if not dry:
-            direction_label = (
-                "to PostgreSQL" if self._direction == "mysql_to_pg" else "to MySQL"
-            )
             confirm = QMessageBox.question(
                 self,
                 "Confirm Migration",
-                f"Migrate {len(selected)} table(s) {direction_label}?\n"
+                f"Migrate {len(selected)} table(s) from '{source_name}' to {len(active_targets)} target(s)?\n"
                 "This will truncate and rewrite the target tables.",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             )
@@ -641,10 +831,9 @@ class MainWindow(QMainWindow):
                 return
 
         # Build runtime config snapshot
-        mysql_cfg, pg_cfg = self._conn_panel.build_config()
         cfg = MigrationConfig(
-            mysql=mysql_cfg,
-            postgres=pg_cfg,
+            source_connection=source_name,
+            target_connections=active_targets,
             table_overrides=self._config.table_overrides,
             column_overrides=self._config.column_overrides,
             selected_tables=selected,
@@ -652,18 +841,17 @@ class MainWindow(QMainWindow):
             truncate_before_insert=True,
             disable_fk_during_migration=True,
             dry_run=dry,
-            direction=self._direction,
         )
 
         self._progress_panel.reset(len(selected))
         self._pump_btn.setEnabled(False)
+        self._stop_btn.setEnabled(False)
         self._migrate_info.set_log_mode(f"Migration — {'DRY RUN' if dry else 'LIVE'} · {len(selected)} tables")
 
         # Compute and display execution order before any data moves
         try:
-            from app.services.dependency_service import DependencyService
-            _src = self._postgres if self._direction == "pg_to_mysql" else self._mysql
-            _dep = DependencyService(_src)
+            src_conn = self._registry.get_connector(source_name)
+            _dep = DependencyService(src_conn)
             _layers = _dep.compute_layers(selected)
             _edges = sum(len(v) for v in _dep._graph.values())
             logger.info(f"FK graph: {_edges} dependency edge(s). {len(_layers)} execution layer(s).")
@@ -674,7 +862,7 @@ class MainWindow(QMainWindow):
 
         # Run in background thread
         self._migration_thread = QThread()
-        self._worker = _MigrationWorker(self._mysql, self._postgres, cfg)
+        self._worker = _MigrationWorker(self._registry, source_name, active_targets, cfg)
         self._worker.moveToThread(self._migration_thread)
 
         self._migration_thread.started.connect(self._worker.run)
@@ -686,39 +874,43 @@ class MainWindow(QMainWindow):
         self._worker.fatal_error.connect(self._on_migration_fatal_error)
 
         self._migration_thread.start()
+        self._stop_btn.setEnabled(True)
+        self._start_busy(f"Migration running… {len(selected)} table(s)")
         logger.info(f"Migration started ({'DRY RUN' if dry else 'LIVE'}), {len(selected)} tables.")
 
     def _on_migration_fatal_error(self, message: str) -> None:
         """Called when the migration worker hits a hard-stop error (e.g. FK disable failed)."""
+        self._stop_btn.setEnabled(False)
+        self._stop_busy()
         QMessageBox.critical(self, "Migration Aborted", message)
 
-    def _on_migration_finished(self, summary: MigrationSummary) -> None:
+    def _on_migration_finished(self, summaries) -> None:
+        self._stop_btn.setEnabled(False)
+        self._stop_busy()
         self._pump_btn.setEnabled(True)
-        logger.info(f"Migration finished: {summary}")
-        self.statusBar().showMessage(f"Done: {summary}")
+        # summaries is list[MigrationSummary] from MultiTargetMigrationService
+        if not summaries:
+            logger.info("Migration finished with no results.")
+            self.statusBar().showMessage("Migration finished (no results).")
+            return
+        # Use last summary for report (or aggregate in the future)
+        summary = summaries[-1] if summaries else None
+        if summary:
+            logger.info(f"Migration finished: {summary}")
+            self.statusBar().showMessage(f"Done: {summary}")
+            self._last_summary = summary
+            self._view_report_btn.setEnabled(True)
+            self._update_pump_failed_btn(summary)
+            dlg = MigrationResultsDialog(summary, self)
+            dlg.repump_requested.connect(self._on_repump_tables)
+            dlg.exec()
 
-        # Post-run verification — query target DB row counts
-        if summary.tgt_table_map:
-            if self._direction == "pg_to_mysql" and self._mysql:
-                for src_table, tgt_table in summary.tgt_table_map.items():
-                    try:
-                        summary.pg_row_counts[src_table] = self._mysql.get_row_count(tgt_table)
-                    except Exception:
-                        summary.pg_row_counts[src_table] = 0
-            elif self._postgres and self._direction == "mysql_to_pg":
-                for src_table, tgt_table in summary.tgt_table_map.items():
-                    try:
-                        summary.pg_row_counts[src_table] = self._postgres.get_row_count(tgt_table)
-                    except Exception:
-                        summary.pg_row_counts[src_table] = 0
-
-        self._last_summary = summary
-        self._view_report_btn.setEnabled(True)
-        self._update_pump_failed_btn(summary)
-
-        dlg = MigrationResultsDialog(summary, self)
-        dlg.repump_requested.connect(self._on_repump_tables)
-        dlg.exec()
+    def _on_stop(self) -> None:
+        """Stop the currently running migration."""
+        if self._worker:
+            logger.info("Stop requested by user.")
+            self._worker.cancel()
+            self._stop_btn.setEnabled(False)
 
     def _on_show_report(self) -> None:
         if self._last_summary is None:
@@ -776,17 +968,6 @@ class MainWindow(QMainWindow):
             self._pump_failed_btn.setEnabled(False)
 
     # ------------------------------------------------------------------
-    # Direction change
-    # ------------------------------------------------------------------
-
-    def _on_direction_changed(self, idx: int) -> None:
-        self._direction = self._direction_combo.itemData(idx)
-        self._has_matched = False  # require re-matching after direction change
-        label = "MySQL → PostgreSQL" if self._direction == "mysql_to_pg" else "PostgreSQL → MySQL"
-        logger.info(f"Migration direction set to: {label}")
-        self.statusBar().showMessage(f"Direction: {label}  (re-run Auto Match to update)")
-
-    # ------------------------------------------------------------------
     # Config persistence
     # ------------------------------------------------------------------
 
@@ -797,9 +978,8 @@ class MainWindow(QMainWindow):
         if not path:
             return
         try:
-            mysql_cfg, pg_cfg = self._conn_panel.build_config()
-            self._config.mysql = mysql_cfg
-            self._config.postgres = pg_cfg
+            self._config.source_connection = self._selected_source_name()
+            self._config.target_connections = self._selected_target_names()
             self._config.selected_tables = self._table_panel.get_selected_tables()
             self._config.batch_size = self._batch_spin.value()
             self._config.dry_run = self._dry_run_cb.isChecked()
@@ -818,7 +998,6 @@ class MainWindow(QMainWindow):
         try:
             cfg = MigrationConfig.load(path)
             self._config = cfg
-            self._conn_panel.load_config(cfg)
             self._batch_spin.setValue(cfg.batch_size)
             self._dry_run_cb.setChecked(cfg.dry_run)
             logger.info(f"Config loaded from {path}")
