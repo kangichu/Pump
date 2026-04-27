@@ -20,12 +20,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 def run_gui() -> None:
     from PySide6.QtWidgets import QApplication
+    from app.ui.splash_screen import SplashScreen
     from app.ui.main_window import MainWindow
 
     app = QApplication(sys.argv)
     app.setApplicationName("Pump")
     app.setOrganizationName("Tandish")
+
+    splash = SplashScreen()
+    splash.show()
+    app.processEvents()
+
+    splash.set_message("Loading connectors…")
+    from app.database import mysql_connector, postgres_connector  # noqa: F401
+
+    splash.set_message("Loading services…")
+    from app.services import migration_service, dependency_service  # noqa: F401
+
+    splash.set_message("Building UI…")
     window = MainWindow()
+
+    splash.finish(window)
     window.show()
     sys.exit(app.exec())
 
