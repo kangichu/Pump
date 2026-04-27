@@ -398,8 +398,6 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _build_source_target_bar(self) -> QWidget:
-        from PySide6.QtWidgets import QListWidget, QListWidgetItem
-
         bar = QWidget()
         bl = QHBoxLayout(bar)
         bl.setContentsMargins(4, 4, 4, 4)
@@ -412,13 +410,12 @@ class MainWindow(QMainWindow):
         bl.addWidget(self._source_combo)
 
         bl.addSpacing(16)
-        bl.addWidget(QLabel("Targets:"))
+        bl.addWidget(QLabel("Target:"))
 
-        self._targets_list = QListWidget()
-        self._targets_list.setFixedHeight(70)
-        self._targets_list.setMinimumWidth(220)
-        self._targets_list.setToolTip("Select one or more target connections")
-        bl.addWidget(self._targets_list)
+        self._target_combo = QComboBox()
+        self._target_combo.setMinimumWidth(200)
+        self._target_combo.setToolTip("Select target connection")
+        bl.addWidget(self._target_combo)
 
         self._activate_btn = QPushButton("⚡  Activate Connections")
         self._activate_btn.clicked.connect(self._on_activate_connections)
@@ -428,7 +425,6 @@ class MainWindow(QMainWindow):
         return bar
 
     def _refresh_source_target_combos(self) -> None:
-        from PySide6.QtWidgets import QListWidgetItem
         names = self._registry.list_connections()
         # Source combo
         current_src = self._source_combo.currentText()
@@ -436,38 +432,27 @@ class MainWindow(QMainWindow):
         self._source_combo.addItems(names)
         if current_src in names:
             self._source_combo.setCurrentText(current_src)
-        # Targets list (checkboxes)
-        checked = {
-            self._targets_list.item(i).text()
-            for i in range(self._targets_list.count())
-            if self._targets_list.item(i).checkState() == Qt.CheckState.Checked
-        }
-        self._targets_list.clear()
-        for name in names:
-            item = QListWidgetItem(name)
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(
-                Qt.CheckState.Checked if name in checked else Qt.CheckState.Unchecked
-            )
-            self._targets_list.addItem(item)
+        # Target combo
+        current_tgt = self._target_combo.currentText()
+        self._target_combo.clear()
+        self._target_combo.addItems(names)
+        if current_tgt in names:
+            self._target_combo.setCurrentText(current_tgt)
 
     def _on_connections_updated(self) -> None:
         """Called when ConnectionManagerPanel emits connection_updated."""
         self._refresh_source_target_combos()
 
     def _on_activate_connections(self) -> None:
-        """Open (connect) source and all checked target connections."""
+        """Open (connect) source and selected target connection."""
         source_name = self._source_combo.currentText()
-        target_names = [
-            self._targets_list.item(i).text()
-            for i in range(self._targets_list.count())
-            if self._targets_list.item(i).checkState() == Qt.CheckState.Checked
-        ]
+        target_name = self._target_combo.currentText()
+        target_names = [target_name] if target_name else []
         if not source_name:
             QMessageBox.warning(self, "No Source", "Select a source connection first.")
             return
         if not target_names:
-            QMessageBox.warning(self, "No Targets", "Check at least one target connection.")
+            QMessageBox.warning(self, "No Target", "Select a target connection.")
             return
 
         self._start_busy(f"Connecting to {source_name} + {len(target_names)} target(s)…")
@@ -520,11 +505,8 @@ class MainWindow(QMainWindow):
         return self._source_combo.currentText()
 
     def _selected_target_names(self) -> list[str]:
-        return [
-            self._targets_list.item(i).text()
-            for i in range(self._targets_list.count())
-            if self._targets_list.item(i).checkState() == Qt.CheckState.Checked
-        ]
+        name = self._target_combo.currentText()
+        return [name] if name else []
 
     # ------------------------------------------------------------------
     # Legacy connection dialog helpers (kept for potential direct use)
